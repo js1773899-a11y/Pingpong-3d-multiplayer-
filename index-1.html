@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>3D Ping Pong</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0c1520; font-family: system-ui, sans-serif; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #score { position: fixed; top: 14px; width: 100%; text-align: center; color: #fff; font-size: 30px; font-weight: 800; pointer-events: none; }
+  #msg { position: fixed; bottom: 28px; width: 100%; text-align: center; color: #fff; font-size: 20px; font-weight: 600; pointer-events: none; padding: 0 12px; box-sizing: border-box; }
+
+  /* Lobby */
+  #lobby { display: none; position: fixed; inset: 0; z-index: 10; align-items: center; justify-content: center;
+    background: rgba(12, 21, 32, 0.93); color: #fff; }
+  #lobby .card { width: min(92vw, 340px); display: flex; flex-direction: column; gap: 12px; }
+  #lobby h1 { margin: 0 0 6px; font-size: 32px; font-weight: 800; text-align: center; }
+  #lobby button, #lobby input { font: inherit; font-size: 18px; font-weight: 700; border: 0; border-radius: 12px; padding: 14px 16px; }
+  #lobby button { color: #fff; cursor: pointer; }
+  #lobby button:focus-visible, #lobby input:focus-visible, #bMenu:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  #bCpu { background: #1a5c8a; }
+  #bHost { background: #e63946; }
+  #bJoin { background: #ffcf4d; color: #1b1b1b !important; }
+  #lobby .row { display: flex; gap: 10px; }
+  #lobby input { flex: 1; min-width: 0; background: #16222f; color: #fff; text-transform: uppercase; letter-spacing: 6px; text-align: center; }
+  #lobby input::placeholder { letter-spacing: 0; color: #7f93a8; text-transform: none; }
+  #hostBox { background: #16222f; border-radius: 12px; padding: 14px; text-align: center; display: flex; flex-direction: column; gap: 10px; }
+  #hostBox[hidden] { display: none; }
+  #roomCode { font-size: 46px; font-weight: 800; letter-spacing: 10px; padding-left: 10px; color: #ffcf4d; font-variant-numeric: tabular-nums; }
+  #hostBox .small { background: #24384c; font-size: 16px; padding: 10px 12px; }
+  #status { min-height: 22px; text-align: center; font-size: 16px; color: #b8c7d6; }
+
+  #bMenu { display: none; position: fixed; top: 12px; right: 12px; z-index: 5; font: inherit; font-size: 14px; font-weight: 700;
+    color: #fff; background: rgba(255,255,255,0.14); border: 0; border-radius: 10px; padding: 8px 12px; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="score">You 0 : 0 CPU</div>
+<div id="msg"></div>
+<button id="bMenu">Leave</button>
+
+<div id="lobby">
+  <div class="card">
+    <h1>3D Ping Pong</h1>
+    <button id="bCpu">Play vs CPU</button>
+    <button id="bHost">Host online game</button>
+    <div id="hostBox" hidden>
+      <div>Room code</div>
+      <div id="roomCode">----</div>
+      <button id="bShare" class="small">Share invite link</button>
+    </div>
+    <div class="row">
+      <input id="code" maxlength="4" placeholder="Room code" autocapitalize="characters" autocomplete="off" spellcheck="false">
+      <button id="bJoin">Join</button>
+    </div>
+    <div id="status"></div>
+  </div>
+</div>
+
+<!-- three.js with backup sources -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>window.THREE || document.write('<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"><\/script>')</script>
+<script>window.THREE || document.write('<script src="https://unpkg.com/three@0.128.0/build/three.min.js"><\/script>')</script>
+
+<!-- PeerJS (WebRTC peer-to-peer, free public signalling server) with backup source -->
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>window.Peer || document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>')</script>
+
+<script>
+const scoreEl = document.getElementById('score');
+const msgEl = document.getElementById('msg');
+const msg = t => { msgEl.textContent = t; };
+
+if (!window.THREE) {
+  msg('three.js failed to load. Save it as three.min.js next to this file and use <script src="three.min.js">.');
+} else {
+
+// ---------- Constants ----------
+const HALF_W = 3, HALF_L = 5;     // table half width / half length
+const R = 0.12;                   // ball radius
+const G = 14;                     // gravity
+const REST = 0.82;                // bounce energy kept
+const NET_H = 0.3;
+const FLOOR_Y = -2.7;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = v => Math.round(v * 1000) / 1000;
+
+// ---------- Mode ----------
+// 'menu'  : lobby is showing
+// 'cpu'   : single player against the CPU
+// 'host'  : you are the red bat, you run the simulation, a friend is the yellow bat
+// 'guest' : you are the yellow bat, the host's simulation is shown to you (camera is flipped)
+let mode = 'menu';
+
+// ---------- Scene ----------
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0c1520);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 100);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  const f = mode === 'guest' ? -1 : 1;     // guest sits at the other end of the table
+  if (camera.aspect < 0.9) { camera.fov = 75; camera.position.set(0, 6.5, 13 * f); }
+  else { camera.fov = 55; camera.position.set(0, 5, 10.5 * f); }
+  camera.updateProjectionMatrix();
+  camera.lookAt(0, 0, -0.8 * f);
+}
+addEventListener('resize', resize); resize();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1));
+const sun = new THREE.DirectionalLight(0xffffff, 0.6);
+sun.position.set(3, 8, 4);
+scene.add(sun);
+
+// ---------- Table ----------
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(80, 80),
+  new THREE.MeshLambertMaterial({ color: 0x16222f })
+);
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = FLOOR_Y;
+scene.add(floor);
+
+const tableTop = new THREE.Mesh(
+  new THREE.BoxGeometry(HALF_W * 2, 0.15, HALF_L * 2),
+  new THREE.MeshLambertMaterial({ color: 0x1a5c8a })
+);
+tableTop.position.y = -0.075;
+scene.add(tableTop);
+
+const lineMat = new THREE.MeshBasicMaterial({ color: 0xffffff, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+function line(w, l, x, z) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), lineMat);
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, 0.004, z);
+  scene.add(m);
+}
+line(0.08, HALF_L * 2, -HALF_W + 0.05, 0);   // side lines
+line(0.08, HALF_L * 2, HALF_W - 0.05, 0);
+line(HALF_W * 2, 0.08, 0, -HALF_L + 0.05);   // end lines
+line(HALF_W * 2, 0.08, 0, HALF_L - 0.05);
+line(0.03, HALF_L * 2, 0, 0);                // centre line
+
+const legMat = new THREE.MeshLambertMaterial({ color: 0x222a33 });
+for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+  const leg = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.6, 0.18), legMat);
+  leg.position.set(sx * (HALF_W - 0.4), -1.45, sz * (HALF_L - 0.6));
+  scene.add(leg);
+}
+
+// Net
+const netMesh = new THREE.Mesh(
+  new THREE.BoxGeometry(HALF_W * 2 + 0.3, NET_H, 0.02),
+  new THREE.MeshLambertMaterial({ color: 0xeeeeee, transparent: true, opacity: 0.55 })
+);
+netMesh.position.y = NET_H / 2;
+scene.add(netMesh);
+const netTop = new THREE.Mesh(
+  new THREE.BoxGeometry(HALF_W * 2 + 0.3, 0.035, 0.03),
+  new THREE.MeshLambertMaterial({ color: 0xffffff })
+);
+netTop.position.y = NET_H;
+scene.add(netTop);
+for (const sx of [-1, 1]) {
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, NET_H + 0.1, 8), legMat);
+  post.position.set(sx * (HALF_W + 0.15), (NET_H + 0.1) / 2, 0);
+  scene.add(post);
+}
+
+// ---------- Bats ----------
+function makeBat(rubberColor) {
+  const bat = new THREE.Group();
+  const wood = new THREE.MeshLambertMaterial({ color: 0xd9a066 });
+  const rubber = new THREE.MeshLambertMaterial({ color: rubberColor });
+  const black = new THREE.MeshLambertMaterial({ color: 0x222222 });
+
+  const blade = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 0.06, 32), wood);
+  const front = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.58, 0.03, 32), rubber);
+  const back = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.58, 0.03, 32), black);
+  front.position.y = 0.045;
+  back.position.y = -0.045;
+
+  const face = new THREE.Group();
+  face.add(blade, front, back);
+  face.rotation.x = Math.PI / 2;
+  face.position.y = 0.8;
+  bat.add(face);
+
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.5, 0.09), wood);
+  handle.position.y = 0.3;
+  bat.add(handle);
+
+  bat.userData.swing = 0;
+  scene.add(bat);
+  return bat;
+}
+// "player" is always the host / single player (red, near end).
+// "cpu" is the CPU in single player, or the guest (yellow, far end) online.
+const player = makeBat(0xe63946);   // red rubber
+const cpu = makeBat(0xffcf4d);      // yellow rubber
+const REST_Y = -0.05;
+player.position.set(0, REST_Y, HALF_L + 0.6);
+cpu.position.set(0, REST_Y, -HALF_L - 0.6);
+
+// ---------- Ball ----------
+const ball = new THREE.Mesh(
+  new THREE.SphereGeometry(R, 16, 12),
+  new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0x333333 })
+);
+scene.add(ball);
+const shadow = new THREE.Mesh(
+  new THREE.CircleGeometry(R, 16),
+  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 })
+);
+shadow.rotation.x = -Math.PI / 2;
+scene.add(shadow);
+
+// ---------- Game state ----------
+let vx = 0, vy = 0, vz = 0;
+let phase = 'waiting';        // waiting | play | over
+let held = true, dead = false, deadTimer = 0, serveTimer = 0;
+let server = 'player', lastHitter = 'player';
+let crossed = false, bouncedOpp = false, ownBounce = 0, rally = 0;
+let pScore = 0, cScore = 0;
+let targetX = 0, batVx = 0, cpuOffset = 0;
+let cpuBatVx = 0, remoteX = 0;      // online: the guest's bat input, as seen by the host
+let msgGuest = '', lastM = null;    // online: text shown to the guest
+let overAt = 0;
+
+const oppName = () => mode === 'cpu' ? 'CPU' : 'Opponent';
+
+function updateScore() {
+  const t = mode === 'guest'
+    ? 'You ' + cScore + ' : ' + pScore + ' Opponent'
+    : 'You ' + pScore + ' : ' + cScore + ' ' + oppName();
+  if (scoreEl.textContent !== t) scoreEl.textContent = t;
+}
+
+// say(hostText, guestText): shows text locally, and queues the guest's version for online play
+function say(h, g) { msg(h); msgGuest = g === undefined ? h : g; }
+
+function award(playerWins, why) {
+  if (dead) return;
+  dead = true; deadTimer = 1.4;
+  if (playerWins) pScore++; else cScore++;
+  updateScore();
+  if (pScore >= 7 || cScore >= 7) {
+    phase = 'over'; overAt = performance.now();
+    const pw = pScore >= 7;
+    say((pw ? 'You win! ' : oppName() + ' wins! ') + 'Tap to play again',
+        (pw ? 'Opponent wins! ' : 'You win! ') + 'Tap to play again');
+  } else {
+    say((playerWins ? 'Point to you' : 'Point to ' + oppName()) + ' (' + why + ')',
+        (playerWins ? 'Point to opponent' : 'Point to you') + ' (' + why + ')');
+  }
+}
+const lastHitterWins = why => award(lastHitter === 'player', why);
+const receiverWins = why => award(lastHitter !== 'player', why);
+
+function startServe() {
+  const n = pScore + cScore;
+  server = (Math.floor(n / 2) % 2 === 0) ? 'player' : 'cpu';
+  phase = 'waiting'; dead = false; held = true; rally = 0;
+  vx = vy = vz = 0;
+  if (server === 'player') say('Tap to serve', 'Opponent serving...');
+  else if (mode === 'cpu') { say('CPU serving...'); serveTimer = 1.0; }
+  else say('Opponent serving...', 'Tap to serve');
+}
+
+function launchServe() {
+  held = false; phase = 'play';
+  lastHitter = server; crossed = false; bouncedOpp = false; ownBounce = 1;
+  const side = server === 'player' ? 1 : -1;
+  vz = -side * 6.5; vy = 0;
+  if (server === 'player') vx = clamp(batVx * 0.25, -1.5, 1.5);
+  else if (mode === 'host') vx = clamp(cpuBatVx * 0.25, -1.5, 1.5);
+  else vx = (Math.random() - 0.5) * 1.6;
+  say('');
+}
+
+function hitBall(who) {
+  const dir = who === 'player' ? -1 : 1;
+  const bat = who === 'player' ? player : cpu;
+  rally++;
+  const s = Math.min(7 + rally * 0.25, 11.5);
+  let tz = 2.4 + Math.random() * 1.9;
+  let tx;
+  if (who === 'player' || mode === 'host') {      // a human is holding this bat
+    const bv = who === 'player' ? batVx : cpuBatVx;
+    tx = clamp((ball.position.x - bat.position.x) * 3.2 + bv * 0.35, -2.6, 2.6);
+  } else {
+    tx = (Math.random() * 2 - 1) * 2.4;
+    if (Math.random() < 0.15) {               // CPU sometimes makes a mistake
+      if (Math.random() < 0.5) tz = 6.2;      // too long
+      else tx = (Math.random() < 0.5 ? -1 : 1) * 3.8; // too wide
+    }
+  }
+  const y0 = ball.position.y, z0 = ball.position.z;
+  const T = Math.abs(dir * tz - z0) / s;
+  vz = dir * s;
+  vx = (tx - ball.position.x) / T;
+  vy = (R - y0 + 0.5 * G * T * T) / T;
+  const tn = Math.abs(z0) / s;                // make sure it clears the net
+  const yn = y0 + vy * tn - 0.5 * G * tn * tn;
+  if (yn < 0.7) vy += (0.7 - yn) / tn;
+
+  lastHitter = who; crossed = false; bouncedOpp = false; ownBounce = 0;
+  bat.userData.swing = 1;
+  const side = -dir;
+  bat.position.z = side * clamp(Math.abs(z0) + 0.3, HALF_L - 1.8, HALF_L + 0.6);
+  bat.position.y = clamp(y0, 0.35, 1.7) - 0.8;
+}
+
+function onTableBounce() {
+  if (dead) return;
+  const side = ball.position.z > 0 ? 'player' : 'cpu';
+  const receiver = lastHitter === 'player' ? 'cpu' : 'player';
+  if (side === receiver) {
+    if (bouncedOpp) lastHitterWins('double bounce');
+    else bouncedOpp = true;
+  } else {
+    if (ownBounce > 0 && !crossed) ownBounce--;   // legal serve bounce
+    else receiverWins('bad bounce');
+  }
+}
+
+// A tap from either player (the host's own tap, or the guest's tap arriving over the network)
+function tap(who) {
+  if (phase === 'waiting' && server === who && held) launchServe();
+  else if (phase === 'over' && performance.now() - overAt > 1000) {
+    pScore = cScore = 0; updateScore(); startServe();
+  }
+}
+
+// ---------- Input ----------
+function setX(clientX) {
+  let v = (clientX / innerWidth - 0.5) * (HALF_W * 2 + 3);
+  if (mode === 'guest') v = -v;               // the guest's view is turned around
+  targetX = clamp(v, -HALF_W - 0.4, HALF_W + 0.4);
+}
+addEventListener('pointermove', e => setX(e.clientX));
+addEventListener('pointerdown', e => {
+  if (mode === 'menu') return;
+  setX(e.clientX);
+  if (mode === 'guest') send({ t: 'tap' });
+  else tap('player');
+});
+
+// ---------- Bat animation ----------
+function swingAnim(bat, side, dt) {
+  bat.userData.swing = Math.max(0, bat.userData.swing - dt * 4);
+  bat.rotation.x = -side * bat.userData.swing * 0.8;
+}
+
+function updateBat(bat, who, dt) {
+  const side = who === 'player' ? 1 : -1;
+  const incoming = !dead && phase === 'play' && lastHitter !== who && bouncedOpp &&
+    Math.sign(ball.position.z) === side && Math.abs(ball.position.z) > HALF_L - 3;
+  let tz = side * (HALF_L + 0.6), ty = REST_Y;
+  if (incoming) {
+    tz = side * clamp(Math.abs(ball.position.z) + 0.3, HALF_L - 1.8, HALF_L + 0.6);
+    ty = clamp(ball.position.y, 0.35, 1.7) - 0.8;
+  }
+  const k = Math.min(1, dt * 14);
+  bat.position.z += (tz - bat.position.z) * k;
+  bat.position.y += (ty - bat.position.y) * k;
+  swingAnim(bat, side, dt);
+}
+
+// ---------- Networking (PeerJS / WebRTC) ----------
+let peer = null, conn = null, lastRx = 0;
+let snap = null, gotSnap = false;
+let sendT = 0, xT = 0, roomCode = '';
+
+const $ = id => document.getElementById(id);
+const lobby = $('lobby'), statusEl = $('status'), hostBox = $('hostBox');
+const codeIn = $('code'), roomCodeEl = $('roomCode'), bMenu = $('bMenu');
+
+function setStatus(t) { statusEl.textContent = t || ''; }
+function send(o) { if (conn && conn.open) { try { conn.send(o); } catch (e) {} } }
+
+function teardown() {
+  const c = conn, p = peer;
+  conn = peer = null;                          // handlers ignore events from old objects
+  try { c && c.close(); } catch (e) {}
+  try { p && p.destroy(); } catch (e) {}
+}
+function showLobby(note) {
+  lobby.style.display = 'flex';
+  bMenu.style.display = 'none';
+  hostBox.hidden = true;
+  setStatus(note);
+  msg('');
+}
+function leave(note) {
+  teardown();
+  mode = 'menu';
+  resize();
+  showLobby(note);
+}
+
+function startGame(m) {
+  mode = m;
+  lobby.style.display = 'none';
+  bMenu.style.display = 'block';
+  pScore = cScore = 0; dead = false; cpuOffset = 0;
+  batVx = cpuBatVx = 0; remoteX = 0; targetX = 0;
+  gotSnap = false; lastM = null; snap = null; sendT = xT = 0;
+  lastRx = performance.now();
+  player.position.set(0, REST_Y, HALF_L + 0.6);
+  cpu.position.set(0, REST_Y, -HALF_L - 0.6);
+  updateScore();
+  resize();
+  if (m === 'guest') { msg('Connecting...'); held = true; phase = 'waiting'; }
+  else startServe();
+}
+
+function wire(c, role) {
+  const opened = () => { if (c === conn) startGame(role); };
+  c.on('open', opened);
+  if (c.open) opened();
+  c.on('data', d => { if (c !== conn) return; lastRx = performance.now(); onData(d); });
+  c.on('close', () => { if (c === conn) leave('Opponent disconnected.'); });
+  c.on('error', () => { if (c === conn) leave('Connection error.'); });
+}
+
+function hostGame() {
+  if (!window.Peer) { setStatus('Online play needs PeerJS, which failed to load.'); return; }
+  teardown();
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  roomCode = Array.from({ length: 4 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+  const code = roomCode;
+  const p = new Peer('pp3d-' + code);
+  peer = p;
+  hostBox.hidden = true;
+  setStatus('Creating room...');
+  p.on('open', () => {
+    if (peer !== p) return;
+    roomCodeEl.textContent = code;
+    hostBox.hidden = false;
+    setStatus('Waiting for your friend to join...');
+  });
+  p.on('error', e => {
+    if (peer !== p) return;
+    if (e.type === 'unavailable-id') hostGame();          // code already taken: pick another
+    else leave('Could not create a room (' + e.type + ').');
+  });
+  p.on('connection', c => {
+    if (peer !== p) return;
+    if (conn) { c.on('open', () => c.close()); return; }  // room is full
+    conn = c;
+    wire(c, 'host');
+  });
+}
+
+function joinGame(raw) {
+  const code = (raw || '').trim().toUpperCase();
+  if (code.length !== 4) { setStatus('Enter the 4-character room code.'); return; }
+  if (!window.Peer) { setStatus('Online play needs PeerJS, which failed to load.'); return; }
+  teardown();
+  hostBox.hidden = true;
+  setStatus('Joining ' + code + '...');
+  const p = new Peer();
+  peer = p;
+  p.on('open', () => {
+    if (peer !== p) return;
+    const c = p.connect('pp3d-' + code, { serialization: 'json' });
+    conn = c;
+    wire(c, 'guest');
+    setTimeout(() => { if (conn === c && !c.open) leave('Could not reach room ' + code + '.'); }, 12000);
+  });
+  p.on('error', e => {
+    if (peer !== p) return;
+    leave(e.type === 'peer-unavailable' ? 'Room ' + code + ' not found.' : 'Connection error (' + e.type + ').');
+  });
+}
+
+function onData(d) {
+  if (!d) return;
+  if (mode === 'host') {
+    if (d.t === 'x' && isFinite(d.x)) remoteX = clamp(d.x, -HALF_W - 0.4, HALF_W + 0.4);
+    else if (d.t === 'tap') tap('cpu');
+  } else if (mode === 'guest' && d.t === 's') {
+    applySnap(d);
+  }
+}
+
+function sendSnap() {
+  send({
+    t: 's',
+    b: [rnd(ball.position.x), rnd(ball.position.y), rnd(ball.position.z)],
+    v: [rnd(vx), rnd(vy), rnd(vz)],
+    h: held ? 1 : 0,
+    p: [rnd(player.position.x), rnd(player.position.y), rnd(player.position.z), rnd(player.userData.swing)],
+    c: [rnd(cpu.position.x), rnd(cpu.position.y), rnd(cpu.position.z), rnd(cpu.userData.swing)],
+    s: [pScore, cScore],
+    m: msgGuest
+  });
+}
+
+function applySnap(d) {
+  snap = d; gotSnap = true;
+  ball.position.set(d.b[0], d.b[1], d.b[2]);
+  vx = d.v[0]; vy = d.v[1]; vz = d.v[2];
+  held = !!d.h;
+  pScore = d.s[0]; cScore = d.s[1];
+  player.userData.swing = d.p[3];
+  cpu.userData.swing = d.c[3];
+  if (d.m !== lastM) { lastM = d.m; msg(d.m); }
+  updateScore();
+}
+
+// ---------- Lobby buttons ----------
+$('bCpu').onclick = () => { teardown(); startGame('cpu'); };
+$('bHost').onclick = hostGame;
+$('bJoin').onclick = () => joinGame(codeIn.value);
+codeIn.addEventListener('keydown', e => { if (e.key === 'Enter') joinGame(codeIn.value); });
+bMenu.addEventListener('pointerdown', e => e.stopPropagation());
+bMenu.onclick = () => leave('');
+$('bShare').onclick = async () => {
+  const url = location.href.split(/[?#]/)[0] + '?room=' + roomCode;
+  if (navigator.share) {
+    try { await navigator.share({ title: '3D Ping Pong', text: 'Join my ping pong game', url }); return; } catch (e) {}
+  }
+  try { await navigator.clipboard.writeText(url); setStatus('Invite link copied.'); }
+  catch (e) { setStatus(url); }
+};
+if (!window.Peer) { $('bHost').style.opacity = $('bJoin').style.opacity = '0.5'; }
+
+// ---------- Simulation steps ----------
+// Host and single player: the full game runs here.
+function hostStep(dt) {
+  // own bat follows pointer
+  const prevX = player.position.x;
+  player.position.x += (targetX - prevX) * Math.min(1, dt * 18);
+  batVx = batVx * 0.8 + ((player.position.x - prevX) / Math.max(dt, 0.001)) * 0.2;
+
+  // opponent bat: CPU brain, or the friend's bat position
+  if (mode === 'cpu') {
+    let cpuTarget = 0;
+    if (phase === 'play' && lastHitter === 'player') cpuTarget = ball.position.x + cpuOffset;
+    const maxMove = 4.6 * dt;
+    cpu.position.x += clamp(cpuTarget - cpu.position.x, -maxMove, maxMove);
+    cpu.position.x = clamp(cpu.position.x, -HALF_W - 0.6, HALF_W + 0.6);
+  } else {
+    const px = cpu.position.x;
+    cpu.position.x += (remoteX - px) * Math.min(1, dt * 30);
+    cpuBatVx = cpuBatVx * 0.8 + ((cpu.position.x - px) / Math.max(dt, 0.001)) * 0.2;
+  }
+
+  if (held) {
+    const b = server === 'player' ? player : cpu;
+    ball.position.set(b.position.x, 0.9, (server === 'player' ? 1 : -1) * 4.2);
+    if (mode === 'cpu' && server === 'cpu' && phase === 'waiting') {
+      serveTimer -= dt;
+      if (serveTimer <= 0) launchServe();
+    }
+  } else {
+    const prevZ = ball.position.z;
+    vy -= G * dt;
+    ball.position.x += vx * dt;
+    ball.position.y += vy * dt;
+    ball.position.z += vz * dt;
+
+    // table bounce (no walls: the ball can leave the table freely)
+    if (vy < 0 && ball.position.y < R && ball.position.y > -0.4 &&
+        Math.abs(ball.position.x) <= HALF_W && Math.abs(ball.position.z) <= HALF_L) {
+      ball.position.y = R;
+      vy = -vy * REST;
+      onTableBounce();
+    }
+
+    // net
+    if ((prevZ > 0) !== (ball.position.z > 0)) {
+      crossed = true;
+      if (!dead && ball.position.y < NET_H + R * 0.5 && Math.abs(ball.position.x) < HALF_W + 0.15) {
+        vz *= -0.2; vx *= 0.5;
+        receiverWins('net');
+      }
+    }
+
+    // floor
+    if (ball.position.y < FLOOR_Y + R && vy < 0) {
+      ball.position.y = FLOOR_Y + R;
+      vy = -vy * 0.5; vx *= 0.8; vz *= 0.8;
+    }
+
+    // ball left the table
+    if (!dead && phase === 'play' && ball.position.y < -0.45) {
+      if (!bouncedOpp) receiverWins('out');
+      else lastHitterWins('missed');
+    }
+
+    // hits
+    if (!dead && phase === 'play') {
+      if (lastHitter === 'cpu' && bouncedOpp && vz > 0 && ball.position.z > HALF_L - 2.2 &&
+          ball.position.y < 2.2 && Math.abs(ball.position.x - player.position.x) < 0.9) {
+        hitBall('player');
+      } else if (lastHitter === 'player' && bouncedOpp && vz < 0 && ball.position.z < -(HALF_L - 2.2) &&
+          ball.position.y < 2.2 && Math.abs(ball.position.x - cpu.position.x) < 0.9) {
+        hitBall('cpu');
+      }
+      if (mode === 'cpu') {
+        if (lastHitter === 'player' && cpuOffset === 0 && !bouncedOpp) {
+          cpuOffset = Math.random() < 0.18 ? (Math.random() < 0.5 ? -1 : 1) * 1.8 : (Math.random() - 0.5) * 0.4;
+        }
+        if (lastHitter === 'cpu') cpuOffset = 0;
+      }
+    }
+
+    // next serve after a point
+    if (dead && phase === 'play') {
+      deadTimer -= dt;
+      if (deadTimer <= 0) { cpuOffset = 0; startServe(); }
+    }
+  }
+
+  updateBat(player, 'player', dt);
+  updateBat(cpu, 'cpu', dt);
+
+  // host streams the game state to the guest ~40 times a second
+  if (mode === 'host') {
+    sendT += dt;
+    if (sendT >= 0.025) { sendT = 0; sendSnap(); }
+  }
+}
+
+// Guest: shows the host's game. Own bat moves instantly; the ball is predicted between snapshots.
+function guestStep(dt) {
+  cpu.position.x += (targetX - cpu.position.x) * Math.min(1, dt * 18);
+  xT += dt;
+  if (xT >= 0.025) { xT = 0; send({ t: 'x', x: rnd(cpu.position.x) }); }
+
+  if (gotSnap) {
+    const k = Math.min(1, dt * 25);
+    player.position.x += (snap.p[0] - player.position.x) * k;
+    player.position.y += (snap.p[1] - player.position.y) * k;
+    player.position.z += (snap.p[2] - player.position.z) * k;
+    cpu.position.y += (snap.c[1] - cpu.position.y) * k;
+    cpu.position.z += (snap.c[2] - cpu.position.z) * k;
+
+    if (!held) {
+      vy -= G * dt;
+      ball.position.x += vx * dt;
+      ball.position.y += vy * dt;
+      ball.position.z += vz * dt;
+      if (vy < 0 && ball.position.y < R && ball.position.y > -0.4 &&
+          Math.abs(ball.position.x) <= HALF_W && Math.abs(ball.position.z) <= HALF_L) {
+        ball.position.y = R;
+        vy = -vy * REST;
+      }
+      if (ball.position.y < FLOOR_Y + R && vy < 0) {
+        ball.position.y = FLOOR_Y + R;
+        vy = -vy * 0.5; vx *= 0.8; vz *= 0.8;
+      }
+    }
+  }
+  swingAnim(player, 1, dt);
+  swingAnim(cpu, -1, dt);
+}
+
+// ---------- Main loop ----------
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.033);
+
+  if (mode === 'host' || mode === 'cpu') hostStep(dt);
+  else if (mode === 'guest') guestStep(dt);
+
+  if ((mode === 'host' || mode === 'guest') && performance.now() - lastRx > 8000) {
+    leave('Connection lost.');
+  }
+
+  // ball shadow on the table
+  const over = Math.abs(ball.position.x) <= HALF_W && Math.abs(ball.position.z) <= HALF_L && ball.position.y > 0;
+  shadow.visible = over;
+  if (over) {
+    shadow.position.set(ball.position.x, 0.006, ball.position.z);
+    shadow.scale.setScalar(Math.max(0.4, 1 - ball.position.y * 0.25));
+  }
+
+  renderer.render(scene, camera);
+}
+
+updateScore();
+showLobby('');
+loop();
+
+// Invite links look like  index.html?room=ABCD
+const invited = new URLSearchParams(location.search).get('room');
+if (invited) { codeIn.value = invited.toUpperCase().slice(0, 4); joinGame(codeIn.value); }
+
+}
+</script>
+</body>
+</html>
